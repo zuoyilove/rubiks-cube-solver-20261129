@@ -6,6 +6,12 @@
 // v2: each total-length rung (19, then 18 / 20 / 21) runs on its own fresh
 // node budget, so the ladder finds the two-phase optimum instead of
 // spending the budget on the longest rungs first (see README).
+// v3: the ladder now descends past 18 (19 -> 18 -> 17 -> ... while the
+// best is above 14); v2 returned a 19-rung solution of length <= 18 at
+// once and never tried shorter totals, missing i001's 16-move solution.
+// An IDA* + pattern-database route was prototyped and measured out:
+// with the phase-1 heuristic alone, 20M nodes find no 17-move solution
+// for cubes where one is known to exist, so no IDA* variant ships here.
 // Only Node built-ins are used.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -369,40 +375,63 @@ function searchTotal(start, total, budget) {
   return dfs1(st, tw0, fl0, sl0, 0, Math.min(total, 12), total, -1);
 }
 
-function solveOne(start, totalBudget) {
-  // v2 ladder: each total gets its own fresh budget. v1 shared one budget
-  // across the ladder 22 -> 18, and the 22/21/20 rungs burned it before the
-  // 19/18 rungs were tried, so v1 kept 21-move solutions where 19- and
-  // 20-move two-phase solutions exist (measured: per-rung searches complete
-  // in at most ~1.8M nodes, so a 2M fresh budget per rung is enough to
-  // decide each rung). Order: try 19 first (the modal optimum); if found,
-  // try 18; if 19 does not exist, fall through to 20, then 21. A rung that
-  // exhausts its search without finding one proves no such solution exists
-  // (phase 1 depth at most 12); a rung that hits its budget simply moves on
-  // to the next rung, so the search degrades gracefully.
-  let best = searchTotal(start, 19, totalBudget);
-  if (best !== null) {
-    if (best.length <= 18) return best;
-    const r18 = searchTotal(start, 18, totalBudget);
-    if (r18 !== null) return r18;
+// Node budgets (counted in nodes, never in wall-clock time, so two runs
+// on the same set write identical bytes).
+const NODES_FIRST = 2000000; // first rung (19) and the 20/21 fallback rungs
+const NODES_DESC = 1500000; // each descending rung (1.18M sufficed on practice)
+const NODES_LADDER_CAP = 5000000; // cumulative ladder cap per cube
+const NODES_FALLBACK = 1000000; // reserve kept for the fallback search
+let cubeUsed = 0; // nodes spent by the ladder on the current cube
+
+function solveOne(start) {
+  // v3 ladder (fixes a v2 early-return flaw: v2 returned a 19-rung
+  // solution of length <= 18 at once and never tried 17, 16, ...; the
+  // 17-rung finds a 16-move solution for i001). Each rung is a complete
+  // decision procedure on its own fresh budget; a rung that exhausts
+  // proves no such solution exists, a rung that aborts just moves on.
+  // Descend while the best is above 14 (at or under par scores 1000
+  // already, par >= 14, so shorter gains nothing).
+  cubeUsed = 0;
+  const run = (total, want) => {
+    const left = NODES_LADDER_CAP - cubeUsed;
+    if (left <= 0) return { moves: null, outcome: 'abort' };
+    const b = want < left ? want : left;
+    const m = searchTotal(start, total, b);
+    cubeUsed += nodes;
+    if (m !== null) return { moves: m, outcome: 'found' };
+    return { moves: null, outcome: aborted ? 'abort' : 'exhaust' };
+  };
+  const r19 = run(19, NODES_FIRST);
+  if (r19.outcome === 'found') {
+    let best = r19.moves;
+    while (best.length > 14) {
+      const d = run(best.length - 1, NODES_DESC);
+      if (d.outcome !== 'found') break; // exhaust: proven optimal; abort: keep best
+      best = d.moves;
+    }
     return best;
   }
-  const r20 = searchTotal(start, 20, totalBudget);
-  if (r20 !== null) return r20;
-  const r21 = searchTotal(start, 21, totalBudget);
-  if (r21 !== null) return r21;
+  // No two-phase solution of <= 19 (exhaust) or the rung aborted: try 20, 21.
+  const r20 = run(20, NODES_FIRST);
+  if (r20.outcome === 'found') return r20.moves;
+  const r21 = run(21, NODES_FIRST);
+  if (r21.outcome === 'found') return r21.moves;
   return null;
 }
 
 // Fallback: a plain first-solution search with a longer ladder, used only
-// when the main ladder found nothing within budget.
+// when the main ladder found nothing within budget. Draws on the reserve
+// kept back from the ladder cap, so the whole cube stays node-bounded.
 function solveFallback(start, budget) {
   const tw0 = twistOf(start.co), fl0 = flipOf(start.eo), sl0 = sliceOf(start.ep);
-  nodes = 0; nodeLimit = budget;
+  let left = budget;
   for (const total of [24, 23]) {
+    if (left <= 0) break;
+    nodes = 0; nodeLimit = left;
     aborted = false; g1nodes = 0;
     const st = { cp: start.cp.slice(), co: start.co.slice(), ep: start.ep.slice(), eo: start.eo.slice() };
     const r = dfs1(st, tw0, fl0, sl0, 0, 12, total, -1);
+    left -= nodes;
     if (r !== null) return r;
     if (aborted) break;
   }
@@ -420,17 +449,15 @@ function solves(start, moves) {
 }
 
 // ------------------------------------------------------------------ driver
-// Node budget per cube, shared across the total-length ladder (see solveOne).
-// Fixed here, never read from the environment or the clock, so two runs
-// on the same set write identical bytes.
-const NODES_PER_CUBE = 2000000;
+// Node budgets are fixed here, never read from the environment or the
+// clock, so two runs on the same set write identical bytes.
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  let moves = solveOne(cube, NODES_PER_CUBE);
-  if (moves === null || !solves(cube, moves)) moves = solveFallback(cube, NODES_PER_CUBE);
+  let moves = solveOne(cube);
+  if (moves === null || !solves(cube, moves)) moves = solveFallback(cube, NODES_FALLBACK);
   if (moves === null || !solves(cube, moves)) throw new Error(`${id}: no solution within node budget`);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
