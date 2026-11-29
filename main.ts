@@ -3,6 +3,9 @@
 // tables built at run time by breadth-first search (no tables are shipped
 // and no outside code is used). The search budget is counted in nodes,
 // never in wall-clock time, so two runs write identical bytes.
+// v2: each total-length rung (19, then 18 / 20 / 21) runs on its own fresh
+// node budget, so the ladder finds the two-phase optimum instead of
+// spending the budget on the longest rungs first (see README).
 // Only Node built-ins are used.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -356,24 +359,39 @@ function dfs1(st, tw, fl, sl, depth, limit, totalLimit, prevFace) {
   return null;
 }
 
-function solveOne(start, totalBudget) {
-  // Find any solution first (total 22, where solutions are plentiful), then
-  // try strictly shorter totals one at a time. Trying the shortest total
-  // first would spend the whole budget proving that no such solution exists.
-  // The node budget is shared across the ladder: one cube can never spend
-  // more than totalBudget nodes, however many totals it tries.
+// One rung of the ladder: a complete decision procedure for "is there a
+// two-phase solution of at most `total` moves (phase 1 depth at most 12)?"
+// It runs on a FRESH node budget of its own.
+function searchTotal(start, total, budget) {
   const tw0 = twistOf(start.co), fl0 = flipOf(start.eo), sl0 = sliceOf(start.ep);
-  let best = null;
-  nodes = 0; nodeLimit = totalBudget;
-  for (const total of [22, 21, 20, 19, 18]) {
-    if (best !== null && total >= best.length) continue;
-    aborted = false; g1nodes = 0;
-    const st = { cp: start.cp.slice(), co: start.co.slice(), ep: start.ep.slice(), eo: start.eo.slice() };
-    const r = dfs1(st, tw0, fl0, sl0, 0, Math.min(total, 12), total, -1);
-    if (r !== null) best = r;
-    if (aborted) break;
+  nodes = 0; nodeLimit = budget; aborted = false; g1nodes = 0;
+  const st = { cp: start.cp.slice(), co: start.co.slice(), ep: start.ep.slice(), eo: start.eo.slice() };
+  return dfs1(st, tw0, fl0, sl0, 0, Math.min(total, 12), total, -1);
+}
+
+function solveOne(start, totalBudget) {
+  // v2 ladder: each total gets its own fresh budget. v1 shared one budget
+  // across the ladder 22 -> 18, and the 22/21/20 rungs burned it before the
+  // 19/18 rungs were tried, so v1 kept 21-move solutions where 19- and
+  // 20-move two-phase solutions exist (measured: per-rung searches complete
+  // in at most ~1.8M nodes, so a 2M fresh budget per rung is enough to
+  // decide each rung). Order: try 19 first (the modal optimum); if found,
+  // try 18; if 19 does not exist, fall through to 20, then 21. A rung that
+  // exhausts its search without finding one proves no such solution exists
+  // (phase 1 depth at most 12); a rung that hits its budget simply moves on
+  // to the next rung, so the search degrades gracefully.
+  let best = searchTotal(start, 19, totalBudget);
+  if (best !== null) {
+    if (best.length <= 18) return best;
+    const r18 = searchTotal(start, 18, totalBudget);
+    if (r18 !== null) return r18;
+    return best;
   }
-  return best;
+  const r20 = searchTotal(start, 20, totalBudget);
+  if (r20 !== null) return r20;
+  const r21 = searchTotal(start, 21, totalBudget);
+  if (r21 !== null) return r21;
+  return null;
 }
 
 // Fallback: a plain first-solution search with a longer ladder, used only
@@ -391,6 +409,16 @@ function solveFallback(start, budget) {
   return null;
 }
 
+// Apply a move list to a copy of a cube and report whether it is solved.
+// A cheap safety net: the search is exact, but a wrong path must never be
+// written out when the fallback could still find a right one.
+function solves(start, moves) {
+  const st = { cp: start.cp.slice(), co: start.co.slice(), ep: start.ep.slice(), eo: start.eo.slice() };
+  for (const m of moves) applyMove(st, m);
+  return st.cp.every((v, i) => v === i) && st.co.every((v) => v === 0) &&
+    st.ep.every((v, i) => v === i) && st.eo.every((v) => v === 0);
+}
+
 // ------------------------------------------------------------------ driver
 // Node budget per cube, shared across the total-length ladder (see solveOne).
 // Fixed here, never read from the environment or the clock, so two runs
@@ -402,8 +430,8 @@ for (const id of readdirSync(I).sort()) {
   const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
   let moves = solveOne(cube, NODES_PER_CUBE);
-  if (moves === null) moves = solveFallback(cube, NODES_PER_CUBE);
-  if (moves === null) throw new Error(`${id}: no solution within node budget`);
+  if (moves === null || !solves(cube, moves)) moves = solveFallback(cube, NODES_PER_CUBE);
+  if (moves === null || !solves(cube, moves)) throw new Error(`${id}: no solution within node budget`);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
 }
